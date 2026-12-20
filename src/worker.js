@@ -1,10 +1,10 @@
-// Cloudflare Worker：Telegram 双向机器人 (防广告加强版 v5.2)
+// Cloudflare Worker：Telegram 双向机器人 (Turnstile 防广告版 v6.0)
 // 变更说明：
-// 1. 人机验证升级：动态随机算术题；答错即作废 + 冷却 60 秒；累计错 3 次自动拉黑 24 小时；取消未验证自动补发。
-// 2. 全局一键重置与帮助：新增 /help、/resetall（重置普通已验证用户，保留 /trust）、/resettrust（清空 /trust 白名单）、/resetall all（全部重置）；升级后自动失效旧版 v4.2 普通验证记录。
+// 1. Cloudflare Turnstile 人机验证（Telegram Mini App 内嵌小窗）：配置 TURNSTILE_SITE_KEY + TURNSTILE_SECRET_KEY 自动启用，服务端校验 Telegram initData HMAC-SHA256 签名 + Turnstile siteverify，100% 拦截纯脚本；未配置时自动降级为动态算术验证。
+// 2. 全局一键重置与帮助：/help（显示当前版本与验证模式）、/resetall、/resettrust、/resetall all；升级后自动失效旧版 v4.2 普通验证记录。
 // 3. 新对话首条风控：非 /trust 用户的第 1 条消息禁止转发频道/群组或包含链接/@用户名（带友好提示），第 2 条起放行。
 // 4. TG 群内管理违禁词：支持 /addword、/delword、/words（存在 TOPIC_MAP KV，无需改 CF 代码），命中静默拦截。
-// 5. 修复与兼容：修复 General 常规话题发送指令携带 thread_id=1 导致无响应的问题；群指令与话题指令均兼容 @机器人名 后缀；Markdown 解析失败自动降级纯文本回复；支持可选 WEBHOOK_SECRET 校验与 thread 反向索引。
+// 5. 安全与兼容：修复 General 常规话题 thread_id=1 兼容；全指令兼容 @机器人名 后缀；支持可选 WEBHOOK_SECRET 校验与 thread 反向索引。
 
 export default {
   async fetch(request, env, ctx) {
@@ -12,6 +12,16 @@ export default {
     if (!env.TOPIC_MAP) return new Response("Error: KV 'TOPIC_MAP' not bound.");
     if (!env.BOT_TOKEN) return new Response("Error: BOT_TOKEN not set.");
     if (!env.SUPERGROUP_ID) return new Response("Error: SUPERGROUP_ID not set.");
+
+    const url = new URL(request.url);
+
+    // --- 1.5 Cloudflare Turnstile Mini App 路由（必须在 WEBHOOK_SECRET 校验前处理） ---
+    if (request.method === "GET" && url.pathname === "/verify") {
+      return renderTurnstilePage(env);
+    }
+    if (request.method === "POST" && url.pathname === "/api/verify") {
+      return await handleTurnstileVerifyApi(request, env);
+    }
 
     if (request.method !== "POST") return new Response("OK");
 
@@ -46,7 +56,7 @@ export default {
     // B. 处理私聊消息
     if (msg.chat && msg.chat.type === "private") {
       try {
-        await handlePrivateMessage(msg, env, ctx);
+        await handlePrivateMessage(msg, url.origin, env, ctx);
       } catch (e) {
         const errText = `⚠️ **系统错误**\n\n\`${e.message}\`\n\n请检查配置: SUPERGROUP_ID / BOT_TOKEN / TOPIC_MAP`;
         await tgCall(env, "sendMessage", { chat_id: msg.chat.id, text: errText, parse_mode: "Markdown" });
@@ -83,12 +93,12 @@ export default {
 
 // ---------------- 核心业务逻辑 ----------------
 
-async function handlePrivateMessage(msg, env, ctx) {
+async function handlePrivateMessage(msg, origin, env, ctx) {
   const userId = msg.chat.id;
   const key = `user:${userId}`;
 
   // 1. 过滤掉非 /start 的指令
-  if (msg.text && msg.text.startsWith("/") && msg.text.trim() !== "/start") {
+  if (msg.text && msg.text.startsWith("/") && !/^\/start(\s|$)/i.test(msg.text.trim())) {
     return;
   }
 
@@ -118,7 +128,12 @@ async function handlePrivateMessage(msg, env, ctx) {
   const isVerified = isTrusted || verified === `v:${epochs.verifyEpoch}`;
 
   if (!isVerified) {
-    // 检查答错后的冷却时间
+    if (isTurnstileEnabled(env)) {
+      await sendTurnstileChallenge(userId, origin, env);
+      return;
+    }
+
+    // 降级模式：动态算术验证（检查答错后的冷却时间）
     const cooldown = await env.TOPIC_MAP.get(`cooldown:${userId}`);
     if (cooldown) {
       await tgCall(env, "sendMessage", {
@@ -259,11 +274,15 @@ async function handleGlobalAdminCommand(msg, env) {
   const cmd = text.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
 
   if (cmd === "/help") {
+    const modeLabel = isTurnstileEnabled(env)
+      ? "✅ Cloudflare Turnstile 网页人机验证"
+      : "⚠️ 动态算术验证（未配置 TURNSTILE_SITE_KEY / TURNSTILE_SECRET_KEY）";
     const helpText = [
-      "🤖 *TG Topic Bot v5.2 指令说明*",
+      "🤖 *TG Topic Bot v6.0 指令说明*",
+      `验证模式：${modeLabel}`,
       "",
       "*群全局指令（General 或任意话题）*",
-      "• `/help` — 查看本帮助与当前版本",
+      "• `/help` — 查看本帮助、当前版本与验证模式",
       "• `/words` — 查看当前违禁词列表",
       "• `/addword 关键词` — 添加违禁词（支持逗号/换行批量）",
       "• `/delword 关键词` — 删除指定违禁词",
@@ -516,7 +535,366 @@ async function handleAdminReply(msg, env, ctx) {
   });
 }
 
-// ---------------- 动态算术验证模块 ----------------
+// ---------------- Cloudflare Turnstile Mini App 验证模块 ----------------
+
+function isTurnstileEnabled(env) {
+  return Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY);
+}
+
+async function sendTurnstileChallenge(userId, origin, env) {
+  const baseUrl = (env.PUBLIC_URL || origin).replace(/\/+$/, "");
+  const verifyUrl = `${baseUrl}/verify`;
+
+  await tgCall(env, "sendMessage", {
+    chat_id: userId,
+    text: "🛡️ *人机验证*\n\n请点击下方按钮完成安全验证，验证通过后再发送您的消息。",
+    parse_mode: "Markdown",
+    reply_markup: {
+      inline_keyboard: [[{ text: "🛡️ 点击进行人机验证", web_app: { url: verifyUrl } }]],
+    },
+  });
+}
+
+function escapeHtmlAttr(str) {
+  return String(str).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+
+function renderTurnstilePage(env) {
+  if (!isTurnstileEnabled(env)) {
+    return new Response("Turnstile is not configured.", {
+      status: 503,
+      headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+    });
+  }
+
+  const siteKey = escapeHtmlAttr(env.TURNSTILE_SITE_KEY.trim());
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>人机验证</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--tg-theme-bg-color, #ffffff);
+      --card: var(--tg-theme-secondary-bg-color, #f4f4f5);
+      --text: var(--tg-theme-text-color, #18181b);
+      --hint: var(--tg-theme-hint-color, #71717a);
+      --btn: var(--tg-theme-button-color, #2563eb);
+      --btn-text: var(--tg-theme-button-text-color, #ffffff);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 360px;
+      background: var(--card);
+      border-radius: 16px;
+      padding: 24px 20px;
+      text-align: center;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 18px;
+      font-weight: 600;
+    }
+    p.desc {
+      margin: 0 0 20px;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--hint);
+    }
+    #cf-widget {
+      min-height: 68px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #status {
+      margin-top: 16px;
+      font-size: 14px;
+      line-height: 1.5;
+      min-height: 22px;
+    }
+    .ok { color: #16a34a; font-weight: 600; }
+    .err { color: #dc2626; }
+    button.retry {
+      display: none;
+      margin: 14px auto 0;
+      padding: 10px 18px;
+      border: 0;
+      border-radius: 10px;
+      background: var(--btn);
+      color: var(--btn-text);
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🛡️ 人机安全验证</h1>
+    <p class="desc">请完成下方 Cloudflare 安全验证，通过后即可返回聊天发送消息。</p>
+    <div id="cf-widget"></div>
+    <div id="status">正在加载验证组件...</div>
+    <button id="retryBtn" class="retry" type="button">重新加载验证</button>
+  </div>
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) tg.ready();
+
+    const statusEl = document.getElementById("status");
+    const retryBtn = document.getElementById("retryBtn");
+    const siteKey = "${siteKey}";
+    let widgetId = null;
+
+    function setStatus(text, cls) {
+      statusEl.textContent = text;
+      statusEl.className = cls || "";
+    }
+
+    async function submitToken(token) {
+      setStatus("正在校验，请稍候...", "");
+      retryBtn.style.display = "none";
+      try {
+        const resp = await fetch("/api/verify", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ initData: tg.initData, token }),
+        });
+        const data = await resp.json();
+        if (resp.ok && data.ok) {
+          setStatus("✅ 验证成功！正在返回聊天...", "ok");
+          setTimeout(() => { if (tg) tg.close(); }, 1000);
+        } else {
+          setStatus("❌ " + (data.error || "验证失败，请重试"), "err");
+          retryBtn.style.display = "inline-block";
+        }
+      } catch (e) {
+        setStatus("❌ 网络异常，请重试", "err");
+        retryBtn.style.display = "inline-block";
+      }
+    }
+
+    function mountTurnstile() {
+      if (!tg || !tg.initData) {
+        setStatus("⚠️ 请从 Telegram 机器人私聊窗口点击按钮打开本页面。", "err");
+        return;
+      }
+      if (!window.turnstile) {
+        setTimeout(mountTurnstile, 150);
+        return;
+      }
+      setStatus("请完成上方验证", "");
+      const theme = tg.colorScheme === "dark" ? "dark" : "light";
+      widgetId = window.turnstile.render("#cf-widget", {
+        sitekey: siteKey,
+        theme,
+        callback: (token) => submitToken(token),
+        "expired-callback": () => {
+          setStatus("⏳ 验证已过期，请重新验证", "err");
+          retryBtn.style.display = "inline-block";
+        },
+        "error-callback": () => {
+          setStatus("❌ 验证组件加载失败，请点击重试", "err");
+          retryBtn.style.display = "inline-block";
+        },
+      });
+    }
+
+    retryBtn.addEventListener("click", () => {
+      retryBtn.style.display = "none";
+      setStatus("正在重新验证...", "");
+      if (window.turnstile && widgetId !== null) {
+        window.turnstile.reset(widgetId);
+      } else {
+        mountTurnstile();
+      }
+    });
+
+    mountTurnstile();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+function jsonResp(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+async function handleTurnstileVerifyApi(request, env) {
+  if (!isTurnstileEnabled(env)) {
+    return jsonResp({ ok: false, error: "Turnstile 未启用" }, 503);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResp({ ok: false, error: "无效请求体" }, 400);
+  }
+
+  const initData = typeof body.initData === "string" ? body.initData : "";
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  if (!initData || !token) {
+    return jsonResp({ ok: false, error: "缺少必要参数" }, 400);
+  }
+
+  // 1. 严格校验 Telegram WebApp initData HMAC-SHA256 签名与有效期
+  const user = await verifyTelegramInitData(initData, env.BOT_TOKEN);
+  if (!user || !user.id) {
+    return jsonResp({ ok: false, error: "Telegram 身份校验失败或已过期，请关闭后重新点击按钮" }, 403);
+  }
+
+  const userId = user.id;
+
+  // 2. 检查封禁与用户名要求
+  const [isBanned, isTempBanned] = await Promise.all([
+    env.TOPIC_MAP.get(`banned:${userId}`),
+    env.TOPIC_MAP.get(`tempban:${userId}`),
+  ]);
+  if (isBanned || isTempBanned) {
+    return jsonResp({ ok: false, error: "当前账号无法使用此机器人" }, 403);
+  }
+  if (!user.username) {
+    return jsonResp({ ok: false, error: "请先在 Telegram 设置中配置用户名 (username) 后重试" }, 403);
+  }
+
+  // 3. 向 Cloudflare Turnstile Siteverify 核验一次性 token
+  const form = new URLSearchParams();
+  form.set("secret", env.TURNSTILE_SECRET_KEY.trim());
+  form.set("response", token);
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (ip) form.set("remoteip", ip);
+
+  let verifyResult;
+  try {
+    const resp = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    verifyResult = await resp.json();
+  } catch {
+    return jsonResp({ ok: false, error: "Cloudflare 验证服务暂时不可用，请重试" }, 502);
+  }
+
+  if (!verifyResult || !verifyResult.success) {
+    return jsonResp({ ok: false, error: "人机验证未通过，请重试" }, 403);
+  }
+
+  // 4. 写入当前 epoch 的已验证状态
+  const [prevVerified, epochs] = await Promise.all([
+    env.TOPIC_MAP.get(`verified:${userId}`),
+    getAuthEpochs(env),
+  ]);
+  const alreadyTrusted = isTrustedValue(prevVerified, epochs.trustEpoch);
+  const alreadyVerified = alreadyTrusted || prevVerified === `v:${epochs.verifyEpoch}`;
+
+  if (!alreadyTrusted) {
+    await Promise.all([
+      env.TOPIC_MAP.put(`verified:${userId}`, `v:${epochs.verifyEpoch}`, { expirationTtl: 2592000 }),
+      env.TOPIC_MAP.delete(`fail:${userId}`),
+      env.TOPIC_MAP.delete(`cooldown:${userId}`),
+    ]);
+  }
+
+  if (!alreadyVerified) {
+    await tgCall(env, "sendMessage", {
+      chat_id: userId,
+      text: "✅ *验证成功*\n\n现在可以发送您的消息了。",
+      parse_mode: "Markdown",
+    });
+  }
+
+  return jsonResp({ ok: true });
+}
+
+async function verifyTelegramInitData(initData, botToken) {
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash || !/^[0-9a-f]{64}$/i.test(hash)) return null;
+
+  const authDate = Number(params.get("auth_date") || "0");
+  const nowSec = Math.floor(Date.now() / 1000);
+  // 10 分钟有效期，防止重放
+  if (!authDate || Math.abs(nowSec - authDate) > 600) return null;
+
+  const pairs = [];
+  for (const [k, v] of params.entries()) {
+    if (k !== "hash") pairs.push([k, v]);
+  }
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
+
+  const enc = new TextEncoder();
+  const webAppKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode("WebAppData"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const secretKeyBuf = await crypto.subtle.sign("HMAC", webAppKey, enc.encode(botToken));
+  const hmacKey = await crypto.subtle.importKey(
+    "raw",
+    secretKeyBuf,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", hmacKey, enc.encode(dataCheckString));
+  const calcHex = [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+  if (!constantTimeEqual(calcHex, hash.toLowerCase())) return null;
+
+  try {
+    const user = JSON.parse(params.get("user") || "null");
+    return user && user.id ? user : null;
+  } catch {
+    return null;
+  }
+}
+
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// ---------------- 动态算术验证模块（未配置 Turnstile 时降级使用） ----------------
 
 function generateMathChallenge() {
   const isAdd = Math.random() < 0.6;
@@ -578,6 +956,15 @@ async function handleCallbackQuery(query, env, ctx) {
   try {
     const data = query.data || "";
     if (!data.startsWith("verify:")) return;
+
+    if (isTurnstileEnabled(env)) {
+      await tgCall(env, "answerCallbackQuery", {
+        callback_query_id: query.id,
+        text: "⚠️ 验证方式已升级，请重新发送消息获取新验证按钮",
+        show_alert: true,
+      });
+      return;
+    }
 
     const parts = data.split(":");
     if (parts.length < 3) return;

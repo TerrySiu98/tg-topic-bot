@@ -1,6 +1,6 @@
 # TG Topic Bot
 
-基于 Cloudflare Workers + KV 的 Telegram 双向私聊机器人，将每位私聊用户自动映射到超级群（Forum Topics）的独立话题中进行回复，内置防广告风控、动态算术验证与群内违禁词管理。
+基于 Cloudflare Workers + KV 的 Telegram 双向私聊机器人，将每位私聊用户自动映射到超级群（Forum Topics）的独立话题中进行回复，内置 **Cloudflare Turnstile（Telegram Mini App 内嵌小窗）** 人机验证、首条消息风控与群内违禁词管理。
 
 单文件零依赖，支持直接在 Cloudflare 控制台粘贴部署，也支持 Wrangler CLI。
 
@@ -15,9 +15,8 @@
 - **O(1) 反向索引**：通过 `thread:<id> -> userId` 直接定位用户，兼容旧版本数据并在首次回复时自动回填索引。
 
 ### 防广告与安全机制
+- **Cloudflare Turnstile 人机验证（推荐）**：配置 `TURNSTILE_SITE_KEY` 与 `TURNSTILE_SECRET_KEY` 后自动启用。未验证用户点击按钮在 Telegram 内弹出小窗完成 Turnstile 验证，服务端同时校验 Telegram 官方 `initData`（HMAC-SHA256 签名 + 10 分钟有效期）与 Turnstile `siteverify`，彻底拦截纯协议脚本；未配置时自动降级为动态算术验证。
 - **强制 Username 检查**：未设置 Telegram `@username` 的账号直接拦截并提示。
-- **动态算术人机验证**：随机生成加减法题目，避免静态题库被脚本命中。
-- **防穷举与自动惩罚**：每次点击无论对错立即作废题目；答错 1 次冷却 60 秒，累计错 3 次自动静默拉黑 24 小时；取消未验证前的消息自动补发。
 - **全局一键重置**：支持按版本号（epoch）秒级失效全员普通验证或清空 `/trust` 白名单（无需逐个清理 KV），且从旧版 v4.2 升级后会自动失效此前通过旧验证的普通用户。
 - **首条消息风控**：非 `/trust` 用户的第 1 条消息禁止转发频道/群组内容或携带链接/`@用户名`（含隐藏超链接与 `t.me/`），给出友好提示后第 2 条起放行。
 - **群内自定义违禁词**：直接在超级群通过指令增删查违禁词（持久化至 KV，无需修改 Worker 代码），非 `/trust` 用户命中后静默拦截。
@@ -77,8 +76,20 @@
 | --- | --- | --- |
 | `BOT_TOKEN` | 是 | BotFather 提供的机器人 Token |
 | `SUPERGROUP_ID` | 是 | 开启 Topics 的超级群 ID（如 `-1001234567890`） |
+| `TURNSTILE_SITE_KEY` | 推荐 | Cloudflare Turnstile 的 Site Key（与下方配对配置后启用网页人机验证） |
+| `TURNSTILE_SECRET_KEY` | 推荐 | Cloudflare Turnstile 的 Secret Key（勾选 Encrypt） |
 | `WEBHOOK_SECRET` | 否 | 自定义随机字符串（仅限 `A-Za-z0-9_-`），配置后自动开启 Webhook 鉴权 |
+| `PUBLIC_URL` | 否 | 可选，显式指定 Worker 对外 `https://` 域名（默认自动从请求 URL 识别） |
 | `API_BASE` | 否 | 自定义 Telegram API 代理地址，默认 `https://api.telegram.org` |
+
+### 第二步（补充）：创建 Cloudflare Turnstile 组件（强烈推荐）
+
+1. 在 Cloudflare Dashboard 左侧栏进入 **Turnstile** -> 点击 **Add widget**。
+2. **Widget name**：随便填（例如 `tg-topic-bot`）。
+3. **Hostname Management**：点击 **Add Hostnames** -> 输入你的 Worker 访问域名（例如 `tg-topic-bot.your-name.workers.dev` 或你绑定的自定义域名，**不要**带 `https://`）。
+4. **Widget Mode**：保持默认 **Managed（托管）** 即可，点击 **Create**。
+5. 将生成的 **Site Key** 和 **Secret Key** 分别填入 Worker 的环境变量 `TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY` 并保存部署。
+6. 在超级群里发送 `/help`，看到 `验证模式：✅ Cloudflare Turnstile 网页人机验证` 即表示启用成功；如果之前已有旧验证用户，顺手发一次 `/resetall` 让所有人切到 Turnstile 重新验证。
 
 #### 方式二：Wrangler CLI
 
@@ -134,6 +145,6 @@ curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 
 ## 开发状态
 
-- 当前版本：`v5.2`（单文件 Cloudflare Worker，已通过本地模拟测试与语法检查，从 v4.2 升级）。
-- 已覆盖：动态算术验证、答错作废与冷却/临时拉黑、全员/白名单一键重置（epoch 机制）、群内 `/help` 与违禁词管理、首条消息链接/`@用户名`/频道转发风控、General 话题与 `@机器人名` 指令兼容、Webhook Secret 校验、话题反向索引。
+- 当前版本：`v6.0`（单文件 Cloudflare Worker，已通过本地 HMAC 签名与 Turnstile 全流程模拟测试）。
+- 已覆盖：Cloudflare Turnstile Telegram Mini App 验证（含 `initData` HMAC-SHA256 验签与降级算术验证）、全员/白名单一键重置（epoch 机制）、群内 `/help` 与违禁词管理、首条消息链接/`@用户名`/频道转发风控、General 话题与 `@机器人名` 指令兼容、Webhook Secret 校验、话题反向索引。
 - 许可证：[MIT](./LICENSE)

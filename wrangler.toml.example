@@ -11,8 +11,11 @@ id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 # 敏感配置建议通过 wrangler secret put 设置，不要明文写进仓库：
 #   npx wrangler secret put BOT_TOKEN
 #   npx wrangler secret put SUPERGROUP_ID
-#   npx wrangler secret put WEBHOOK_SECRET   # 可选，但强烈建议配置
+#   npx wrangler secret put TURNSTILE_SITE_KEY     # 强烈推荐：Cloudflare Turnstile Site Key
+#   npx wrangler secret put TURNSTILE_SECRET_KEY   # 强烈推荐：Cloudflare Turnstile Secret Key
+#   npx wrangler secret put WEBHOOK_SECRET         # 可选，但建议配置
 #
-# 如需自定义 Telegram API 反代地址，可取消下方注释：
+# 如需自定义 Telegram API 反代地址或显式指定对外访问域名，可取消下方注释：
 # [vars]
 # API_BASE = "https://api.telegram.org"
+# PUBLIC_URL = "https://your-worker.your-subdomain.workers.dev"
