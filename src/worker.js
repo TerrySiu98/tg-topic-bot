@@ -1,10 +1,10 @@
-// Cloudflare Worker：Telegram 双向机器人 (防广告加强版 v5.1)
+// Cloudflare Worker：Telegram 双向机器人 (防广告加强版 v5.2)
 // 变更说明：
 // 1. 人机验证升级：动态随机算术题；答错即作废 + 冷却 60 秒；累计错 3 次自动拉黑 24 小时；取消未验证自动补发。
-// 2. 全局一键重置：新增 /resetall（重置普通已验证用户，保留 /trust）、/resettrust（清空 /trust 白名单）、/resetall all（全部重置）；升级后自动失效旧版 v4.2 普通验证记录。
+// 2. 全局一键重置与帮助：新增 /help、/resetall（重置普通已验证用户，保留 /trust）、/resettrust（清空 /trust 白名单）、/resetall all（全部重置）；升级后自动失效旧版 v4.2 普通验证记录。
 // 3. 新对话首条风控：非 /trust 用户的第 1 条消息禁止转发频道/群组或包含链接/@用户名（带友好提示），第 2 条起放行。
 // 4. TG 群内管理违禁词：支持 /addword、/delword、/words（存在 TOPIC_MAP KV，无需改 CF 代码），命中静默拦截。
-// 5. 安全与性能：支持可选 WEBHOOK_SECRET 校验；新增 thread:<id> 反向索引（兼容旧数据自动回填）。
+// 5. 修复与兼容：修复 General 常规话题发送指令携带 thread_id=1 导致无响应的问题；群指令与话题指令均兼容 @机器人名 后缀；Markdown 解析失败自动降级纯文本回复；支持可选 WEBHOOK_SECRET 校验与 thread 反向索引。
 
 export default {
   async fetch(request, env, ctx) {
@@ -225,19 +225,62 @@ async function forwardToTopic(msg, userId, key, rec, verifyEpoch, env, ctx) {
   }
 }
 
-// ---------------- 群内全局违禁词管理 ----------------
+// ---------------- 群内全局管理指令 ----------------
+
+async function replyInSupergroup(msg, env, text, useMarkdown = true) {
+  const payload = {
+    chat_id: env.SUPERGROUP_ID,
+    text,
+    ...(useMarkdown ? { parse_mode: "Markdown" } : {}),
+  };
+
+  // Telegram General 常规话题 (id=1 或 is_topic_message=false) 不能传 message_thread_id
+  if (msg.is_topic_message && msg.message_thread_id && Number(msg.message_thread_id) !== 1) {
+    payload.message_thread_id = msg.message_thread_id;
+  }
+
+  let res = await tgCall(env, "sendMessage", payload);
+  if (!res.ok && useMarkdown) {
+    const fallback = { ...payload };
+    delete fallback.parse_mode;
+    res = await tgCall(env, "sendMessage", fallback);
+  }
+  if (!res.ok && payload.message_thread_id) {
+    const fallback = { chat_id: env.SUPERGROUP_ID, text };
+    res = await tgCall(env, "sendMessage", fallback);
+  }
+  return res;
+}
 
 async function handleGlobalAdminCommand(msg, env) {
   const text = (msg.text || "").trim();
   if (!text.startsWith("/")) return false;
 
-  const replyOpts = {
-    chat_id: env.SUPERGROUP_ID,
-    ...(msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}),
-    parse_mode: "Markdown",
-  };
-
   const cmd = text.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
+
+  if (cmd === "/help") {
+    const helpText = [
+      "🤖 *TG Topic Bot v5.2 指令说明*",
+      "",
+      "*群全局指令（General 或任意话题）*",
+      "• `/help` — 查看本帮助与当前版本",
+      "• `/words` — 查看当前违禁词列表",
+      "• `/addword 关键词` — 添加违禁词（支持逗号/换行批量）",
+      "• `/delword 关键词` — 删除指定违禁词",
+      "• `/resetall` — 重置全部普通已验证用户（保留 `/trust`）",
+      "• `/resettrust` — 清空全部 `/trust` 永久信任白名单",
+      "• `/resetall all` — 全部重置（普通验证 + 信任白名单）",
+      "",
+      "*话题内指令（在对应用户话题中发送）*",
+      "• `/info` — 查看用户信息",
+      "• `/trust` — 设为永久信任",
+      "• `/reset` — 重置该用户验证状态",
+      "• `/close` / `/open` — 关闭或恢复对话",
+      "• `/ban` / `/unban` — 封禁或解封该用户",
+    ].join("\n");
+    await replyInSupergroup(msg, env, helpText);
+    return true;
+  }
 
   if (cmd === "/resetall") {
     const arg = text.split(/\s+/)[1]?.toLowerCase() || "";
@@ -250,18 +293,20 @@ async function handleGlobalAdminCommand(msg, env) {
         env.TOPIC_MAP.put("config:verify_epoch", nextVerifyEpoch),
         env.TOPIC_MAP.put("config:trust_epoch", nextTrustEpoch),
       ]);
-      await tgCall(env, "sendMessage", {
-        ...replyOpts,
-        text: `🔄 **已全局重置全部验证与信任白名单**\n\n所有用户（含此前 \`/trust\` 信任用户）下次发消息均需重新通过人机验证。`,
-      });
+      await replyInSupergroup(
+        msg,
+        env,
+        "🔄 *已全局重置全部验证与信任白名单*\n\n所有用户（含此前 `/trust` 信任用户）下次发消息均需重新通过人机验证。"
+      );
       return true;
     }
 
     await env.TOPIC_MAP.put("config:verify_epoch", nextVerifyEpoch);
-    await tgCall(env, "sendMessage", {
-      ...replyOpts,
-      text: `🔄 **已重置所有普通已验证用户**\n\n此前通过验证的普通用户下次发消息均需重新验证（\`/trust\` 永久信任白名单已保留）。\n\n如需连同 \`/trust\` 一起清空，请发送 \`/resetall all\` 或 \`/resettrust\`。`,
-    });
+    await replyInSupergroup(
+      msg,
+      env,
+      "🔄 *已重置所有普通已验证用户*\n\n此前通过验证的普通用户下次发消息均需重新验证（`/trust` 永久信任白名单已保留）。\n\n如需连同 `/trust` 一起清空，请发送 `/resetall all` 或 `/resettrust`。"
+    );
     return true;
   }
 
@@ -269,10 +314,11 @@ async function handleGlobalAdminCommand(msg, env) {
     const epochs = await getAuthEpochs(env);
     const nextTrustEpoch = String(Number(epochs.trustEpoch) + 1);
     await env.TOPIC_MAP.put("config:trust_epoch", nextTrustEpoch);
-    await tgCall(env, "sendMessage", {
-      ...replyOpts,
-      text: "🔄 **已清空全部 `/trust` 永久信任白名单**\n\n此前信任的用户下次发消息需重新通过验证（如需保留个别熟人，请在其话题中重新发送 `/trust`）。",
-    });
+    await replyInSupergroup(
+      msg,
+      env,
+      "🔄 *已清空全部 `/trust` 永久信任白名单*\n\n此前信任的用户下次发消息需重新通过验证（如需保留个别熟人，请在其话题中重新发送 `/trust`）。"
+    );
     return true;
   }
 
@@ -280,16 +326,16 @@ async function handleGlobalAdminCommand(msg, env) {
     const words = await getBlockedWords(env);
     const body =
       words.length > 0
-        ? `🛡️ **当前违禁词 (${words.length} 个)**\n\n${words.map((w, i) => `${i + 1}. \`${w}\``).join("\n")}`
+        ? `🛡️ *当前违禁词 (${words.length} 个)*\n\n${words.map((w, i) => `${i + 1}. \`${w}\``).join("\n")}`
         : "🛡️ 当前未设置任何违禁词。\n\n使用 `/addword 关键词` 添加。";
-    await tgCall(env, "sendMessage", { ...replyOpts, text: body });
+    await replyInSupergroup(msg, env, body);
     return true;
   }
 
-  if (text.startsWith("/addword")) {
+  if (cmd === "/addword") {
     const raw = text.replace(/^\/addword(@\w+)?\s*/i, "").trim();
     if (!raw) {
-      await tgCall(env, "sendMessage", { ...replyOpts, text: "用法：`/addword 关键词`（支持用换行或逗号一次添加多个）" });
+      await replyInSupergroup(msg, env, "用法：`/addword 关键词`（支持用换行或逗号一次添加多个）");
       return true;
     }
     const incoming = raw
@@ -311,27 +357,24 @@ async function handleGlobalAdminCommand(msg, env) {
       added.length > 0
         ? `✅ 已添加违禁词：${added.map((w) => `\`${w}\``).join("、")}\n当前共 ${words.length} 个。`
         : "ℹ️ 这些关键词已存在，未重复添加。";
-    await tgCall(env, "sendMessage", { ...replyOpts, text: resText });
+    await replyInSupergroup(msg, env, resText);
     return true;
   }
 
-  if (text.startsWith("/delword")) {
+  if (cmd === "/delword") {
     const target = text.replace(/^\/delword(@\w+)?\s*/i, "").trim();
     if (!target) {
-      await tgCall(env, "sendMessage", { ...replyOpts, text: "用法：`/delword 关键词`" });
+      await replyInSupergroup(msg, env, "用法：`/delword 关键词`");
       return true;
     }
     const words = await getBlockedWords(env);
     const next = words.filter((w) => w.toLowerCase() !== target.toLowerCase());
     if (next.length === words.length) {
-      await tgCall(env, "sendMessage", { ...replyOpts, text: `⚠️ 未找到违禁词：\`${target}\`` });
+      await replyInSupergroup(msg, env, `⚠️ 未找到违禁词：\`${target}\``);
       return true;
     }
     await env.TOPIC_MAP.put("config:blockwords", JSON.stringify(next));
-    await tgCall(env, "sendMessage", {
-      ...replyOpts,
-      text: `🗑️ 已删除违禁词：\`${target}\`\n当前剩余 ${next.length} 个。`,
-    });
+    await replyInSupergroup(msg, env, `🗑️ 已删除违禁词：\`${target}\`\n当前剩余 ${next.length} 个。`);
     return true;
   }
 
@@ -343,12 +386,13 @@ async function handleGlobalAdminCommand(msg, env) {
 async function handleAdminReply(msg, env, ctx) {
   const threadId = msg.message_thread_id;
   const text = (msg.text || "").trim();
+  const cmd = text.startsWith("/") ? text.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase() : "";
 
   const userId = await findUserIdByThread(threadId, env);
   if (!userId) return;
 
   // --- 管理员指令区域 ---
-  if (text === "/close") {
+  if (cmd === "/close") {
     const key = `user:${userId}`;
     let rec = await env.TOPIC_MAP.get(key, { type: "json" });
     if (rec) {
@@ -365,7 +409,7 @@ async function handleAdminReply(msg, env, ctx) {
     return;
   }
 
-  if (text === "/open") {
+  if (cmd === "/open") {
     const key = `user:${userId}`;
     let rec = await env.TOPIC_MAP.get(key, { type: "json" });
     if (rec) {
@@ -382,7 +426,7 @@ async function handleAdminReply(msg, env, ctx) {
     return;
   }
 
-  if (text === "/reset") {
+  if (cmd === "/reset") {
     const key = `user:${userId}`;
     const rec = await env.TOPIC_MAP.get(key, { type: "json" });
     const tasks = [
@@ -406,7 +450,7 @@ async function handleAdminReply(msg, env, ctx) {
     return;
   }
 
-  if (text === "/trust") {
+  if (cmd === "/trust") {
     const { trustEpoch } = await getAuthEpochs(env);
     await env.TOPIC_MAP.put(`verified:${userId}`, `trusted:${trustEpoch}`);
     await tgCall(env, "sendMessage", {
@@ -418,7 +462,7 @@ async function handleAdminReply(msg, env, ctx) {
     return;
   }
 
-  if (text === "/ban") {
+  if (cmd === "/ban") {
     await env.TOPIC_MAP.put(`banned:${userId}`, "1");
     await tgCall(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
@@ -429,7 +473,7 @@ async function handleAdminReply(msg, env, ctx) {
     return;
   }
 
-  if (text === "/unban") {
+  if (cmd === "/unban") {
     await Promise.all([
       env.TOPIC_MAP.delete(`banned:${userId}`),
       env.TOPIC_MAP.delete(`tempban:${userId}`),
@@ -445,7 +489,7 @@ async function handleAdminReply(msg, env, ctx) {
     return;
   }
 
-  if (text === "/info") {
+  if (cmd === "/info") {
     const chatInfo = await tgCall(env, "getChat", { chat_id: userId });
     const r = chatInfo.result || {};
     const username = r.username ? `@${r.username}` : "未设置";
