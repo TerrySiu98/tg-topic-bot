@@ -9,11 +9,21 @@ binding = "TOPIC_MAP"
 id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
 # 敏感配置建议通过 wrangler secret put 设置，不要明文写进仓库：
+#
+# === 方式 A：多 Bot 模式（推荐，单 Worker + 单 KV + 单 Turnstile 托管多个号/多个 Bot） ===
+#   npx wrangler secret put BOTS_CONFIG
+#   值示例（JSON）：
+#   {"acc1":{"token":"BOT1_TOKEN","supergroupId":"-1001111111111"},"acc2":{"token":"BOT2_TOKEN","supergroupId":"-1002222222222"}}
+#   可选单 Bot 字段：secret（覆盖全局 WEBHOOK_SECRET）、apiBase（覆盖 API_BASE）、prefix（自定义 KV 前缀）
+#
+# === 方式 B：单 Bot 模式（100% 向下兼容，也可与 BOTS_CONFIG 并存） ===
 #   npx wrangler secret put BOT_TOKEN
 #   npx wrangler secret put SUPERGROUP_ID
+#
+# === 人机验证与安全（所有 Bot 共用一套 Turnstile 组件） ===
 #   npx wrangler secret put TURNSTILE_SITE_KEY     # 强烈推荐：Cloudflare Turnstile Site Key
 #   npx wrangler secret put TURNSTILE_SECRET_KEY   # 强烈推荐：Cloudflare Turnstile Secret Key
-#   npx wrangler secret put WEBHOOK_SECRET         # 可选，但建议配置
+#   npx wrangler secret put WEBHOOK_SECRET         # 可选，所有未单独指定 secret 的 Bot 共用
 #
 # 如需自定义 Telegram API 反代地址或显式指定对外访问域名，可取消下方注释：
 # [vars]
