@@ -1,0 +1,18 @@
+name = "tg-topic-bot"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+# 1. 先创建 KV 命名空间：npx wrangler kv namespace create TOPIC_MAP
+# 2. 将返回的 id 填到下方，并把本文件复制为 wrangler.toml
+[[kv_namespaces]]
+binding = "TOPIC_MAP"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# 敏感配置建议通过 wrangler secret put 设置，不要明文写进仓库：
+#   npx wrangler secret put BOT_TOKEN
+#   npx wrangler secret put SUPERGROUP_ID
+#   npx wrangler secret put WEBHOOK_SECRET   # 可选，但强烈建议配置
+#
+# 如需自定义 Telegram API 反代地址，可取消下方注释：
+# [vars]
+# API_BASE = "https://api.telegram.org"

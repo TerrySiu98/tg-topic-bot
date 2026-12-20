@@ -1,0 +1,134 @@
+# TG Topic Bot
+
+基于 Cloudflare Workers + KV 的 Telegram 双向私聊机器人，将每位私聊用户自动映射到超级群（Forum Topics）的独立话题中进行回复，内置防广告风控、动态算术验证与群内违禁词管理。
+
+单文件零依赖，支持直接在 Cloudflare 控制台粘贴部署，也支持 Wrangler CLI。
+
+---
+
+## 功能列表
+
+### 双向消息与话题管理
+- **独立话题映射**：每位私聊用户自动在超级群创建独立 Topic，标题包含姓名与 `@username`。
+- **双向转发与媒体组聚合**：支持文字、图片、视频、文件及多图/多视频媒体组（Media Group）合并转发。
+- **话题状态同步**：手动关闭/重开 Topic 或使用指令均可同步拦截/恢复用户消息。
+- **O(1) 反向索引**：通过 `thread:<id> -> userId` 直接定位用户，兼容旧版本数据并在首次回复时自动回填索引。
+
+### 防广告与安全机制
+- **强制 Username 检查**：未设置 Telegram `@username` 的账号直接拦截并提示。
+- **动态算术人机验证**：随机生成加减法题目，避免静态题库被脚本命中。
+- **防穷举与自动惩罚**：每次点击无论对错立即作废题目；答错 1 次冷却 60 秒，累计错 3 次自动静默拉黑 24 小时；取消未验证前的消息自动补发。
+- **首条消息风控**：非 `/trust` 用户的第 1 条消息禁止转发频道/群组内容或携带链接（含隐藏超链接与 `t.me/`），给出友好提示后第 2 条起放行。
+- **群内自定义违禁词**：直接在超级群通过指令增删查违禁词（持久化至 KV，无需修改 Worker 代码），非 `/trust` 用户命中后静默拦截。
+- **Webhook Secret 校验**：支持配置 `WEBHOOK_SECRET`，校验 `X-Telegram-Bot-Api-Secret-Token` 请求头，防止伪造回调。
+
+---
+
+## 管理员指令
+
+### 话题内指令（在对应用户的 Topic 中发送）
+
+| 指令 | 说明 |
+| --- | --- |
+| `/info` | 查看用户 UID、Full Name、Username、Topic ID 与私聊链接 |
+| `/trust` | 设为永久信任（豁免人机验证、首条链接限制与违禁词过滤） |
+| `/reset` | 重置该用户的验证状态、错误次数与临时封禁 |
+| `/close` | 关闭当前对话与 Topic，停止接收该用户消息 |
+| `/open` | 重新打开当前对话与 Topic |
+| `/ban` | 永久封禁该用户（静默丢弃后续消息） |
+| `/unban` | 解除封禁（含临时封禁与冷却状态） |
+
+### 群全局指令（在 General 或任意 Topic 中发送）
+
+| 指令 | 说明 |
+| --- | --- |
+| `/words` | 查看当前违禁词列表 |
+| `/addword 关键词` | 添加违禁词（支持用逗号或换行一次添加多个） |
+| `/delword 关键词` | 删除指定违禁词 |
+
+---
+
+## 部署教程
+
+### 第一步：准备 Telegram Bot 与超级群
+
+1. 在 Telegram 找 [@BotFather](https://t.me/BotFather) 发送 `/newbot`，获取 `BOT_TOKEN`。
+2. 创建一个新的 Telegram 群组，在群设置中开启 **话题（Topics）** 功能（开启后会自动升级为超级群）。
+3. 将机器人拉入群组并设为 **管理员**，确保勾选 **管理话题（Manage Topics）** 权限。
+4. 获取该超级群的 `SUPERGROUP_ID`（必须是以 `-100` 开头的数字，可通过转发群内消息给 `@userinfobot` / `@RawDataBot` 查看）。
+
+### 第二步：部署到 Cloudflare Workers
+
+#### 方式一：Cloudflare 网页控制台（推荐，无需本地环境）
+
+1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/)，进入 **Workers & Pages -> KV**，创建一个名为 `TOPIC_MAP` 的 KV 命名空间。
+2. 进入 **Workers & Pages -> Create -> Create Worker**，创建新 Worker。
+3. 打开仓库中的 [`src/worker.js`](./src/worker.js)，将全部内容复制粘贴进 Worker 编辑器并点击 **Deploy**。
+4. 进入该 Worker 的 **Settings -> Bindings**：
+   - 添加 **KV Namespace** 绑定：Variable name 填 `TOPIC_MAP`，选择刚才创建的 KV。
+5. 进入 **Settings -> Variables and Secrets**，添加以下环境变量（建议勾选 Encrypt）：
+
+| 变量名 | 必填 | 说明 |
+| --- | --- | --- |
+| `BOT_TOKEN` | 是 | BotFather 提供的机器人 Token |
+| `SUPERGROUP_ID` | 是 | 开启 Topics 的超级群 ID（如 `-1001234567890`） |
+| `WEBHOOK_SECRET` | 否 | 自定义随机字符串（仅限 `A-Za-z0-9_-`），配置后自动开启 Webhook 鉴权 |
+| `API_BASE` | 否 | 自定义 Telegram API 代理地址，默认 `https://api.telegram.org` |
+
+#### 方式二：Wrangler CLI
+
+```bash
+git clone https://github.com/TerrySiu98/tg-topic-bot.git
+cd tg-topic-bot
+
+# 1. 创建 KV 命名空间
+npx wrangler kv namespace create TOPIC_MAP
+
+# 2. 复制配置模板并填入上一步返回的 KV id
+cp wrangler.toml.example wrangler.toml
+
+# 3. 写入密钥环境变量
+npx wrangler secret put BOT_TOKEN
+npx wrangler secret put SUPERGROUP_ID
+npx wrangler secret put WEBHOOK_SECRET
+
+# 4. 部署
+npx wrangler deploy
+```
+
+### 第三步：绑定 Telegram Webhook
+
+将以下命令中的 `<BOT_TOKEN>`、`<WORKER_URL>`（如 `https://tg-topic-bot.your-name.workers.dev`）和 `<WEBHOOK_SECRET>` 替换为你的实际值后执行：
+
+```bash
+# 如果配置了 WEBHOOK_SECRET（推荐）
+curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "<WORKER_URL>",
+    "secret_token": "<WEBHOOK_SECRET>"
+  }'
+
+# 如果未配置 WEBHOOK_SECRET
+curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "<WORKER_URL>"}'
+```
+
+返回 `{"ok":true,"result":true,"description":"Webhook was set"}` 即表示绑定成功。
+
+---
+
+## 注意事项
+
+- **已有旧版升级**：直接覆盖 `src/worker.js` 即可，沿用原有 `TOPIC_MAP` KV 数据，老对话无需重建。
+- **免费额度**：Cloudflare Workers 与 KV 免费版足够个人日常私聊使用；KV 为最终一致性，极端并发下媒体组偶发拆分为单条属正常现象。
+- **安全建议**：建议同时配置 `WEBHOOK_SECRET` 并在 `setWebhook` 时传入相同的 `secret_token`，防止外部直接向 Worker URL 发送伪造更新。
+
+---
+
+## 开发状态
+
+- 当前版本：`v5.0`（单文件 Cloudflare Worker，已通过静态语法检查，从 v4.2 升级）。
+- 已覆盖：动态算术验证、答错作废与冷却/临时拉黑、首条消息链接与频道转发风控、群内违禁词管理、Webhook Secret 校验、话题反向索引。
+- 许可证：[MIT](./LICENSE)
