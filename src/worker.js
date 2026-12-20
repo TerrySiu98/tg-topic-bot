@@ -1,9 +1,10 @@
-// Cloudflare Worker：Telegram 双向机器人 (防广告加强版 v5.0)
+// Cloudflare Worker：Telegram 双向机器人 (防广告加强版 v5.1)
 // 变更说明：
 // 1. 人机验证升级：动态随机算术题；答错即作废 + 冷却 60 秒；累计错 3 次自动拉黑 24 小时；取消未验证自动补发。
-// 2. 新对话首条风控：非 /trust 用户的第 1 条消息禁止转发频道/群组或包含链接（带友好提示），第 2 条起放行。
-// 3. TG 群内管理违禁词：支持 /addword、/delword、/words（存在 TOPIC_MAP KV，无需改 CF 代码），命中静默拦截。
-// 4. 安全与性能：支持可选 WEBHOOK_SECRET 校验；新增 thread:<id> 反向索引（兼容旧数据自动回填）。
+// 2. 全局一键重置：新增 /resetall（重置普通已验证用户，保留 /trust）、/resettrust（清空 /trust 白名单）、/resetall all（全部重置）；升级后自动失效旧版 v4.2 普通验证记录。
+// 3. 新对话首条风控：非 /trust 用户的第 1 条消息禁止转发频道/群组或包含链接/@用户名（带友好提示），第 2 条起放行。
+// 4. TG 群内管理违禁词：支持 /addword、/delword、/words（存在 TOPIC_MAP KV，无需改 CF 代码），命中静默拦截。
+// 5. 安全与性能：支持可选 WEBHOOK_SECRET 校验；新增 thread:<id> 反向索引（兼容旧数据自动回填）。
 
 export default {
   async fetch(request, env, ctx) {
@@ -108,9 +109,15 @@ async function handlePrivateMessage(msg, env, ctx) {
     return;
   }
 
-  // 4. 检查验证状态
-  const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
-  if (!verified) {
+  // 4. 检查验证状态（按 epoch 校验，自动失效旧版 v4.2 的 "1" 与被 /resetall 重置的记录）
+  const [verified, epochs] = await Promise.all([
+    env.TOPIC_MAP.get(`verified:${userId}`),
+    getAuthEpochs(env),
+  ]);
+  const isTrusted = isTrustedValue(verified, epochs.trustEpoch);
+  const isVerified = isTrusted || verified === `v:${epochs.verifyEpoch}`;
+
+  if (!isVerified) {
     // 检查答错后的冷却时间
     const cooldown = await env.TOPIC_MAP.get(`cooldown:${userId}`);
     if (cooldown) {
@@ -125,8 +132,6 @@ async function handlePrivateMessage(msg, env, ctx) {
     return;
   }
 
-  const isTrusted = verified === "trusted";
-
   // 5. 违禁词检查（非 /trust 用户，命中直接静默拦截）
   if (!isTrusted) {
     const contentText = [msg.text || "", msg.caption || ""].join("\n").trim();
@@ -135,14 +140,14 @@ async function handlePrivateMessage(msg, env, ctx) {
     }
   }
 
-  // 6. 新对话首条消息风控（非 /trust 用户第 1 条消息禁止链接或转发频道/群组）
+  // 6. 新对话首条消息风控（非 /trust 用户第 1 条消息禁止链接/@用户名或转发频道/群组）
   let rec = await env.TOPIC_MAP.get(key, { type: "json" });
   if (rec && rec.closed) {
     await tgCall(env, "sendMessage", { chat_id: userId, text: "🚫 当前对话已被管理员关闭。" });
     return;
   }
 
-  const isFirstMessage = !rec || !rec.first_passed;
+  const isFirstMessage = !rec || rec.first_passed_epoch !== epochs.verifyEpoch;
   if (!isTrusted && isFirstMessage) {
     if (isForwardedFromChannelOrGroup(msg)) {
       await tgCall(env, "sendMessage", {
@@ -154,24 +159,25 @@ async function handlePrivateMessage(msg, env, ctx) {
     if (hasLinkOrMention(msg)) {
       await tgCall(env, "sendMessage", {
         chat_id: userId,
-        text: "⚠️ 为防止广告骚扰，首条消息暂不支持发送链接，请先用纯文字说明来意，下一条起即可正常发送链接。",
+        text: "⚠️ 为防止广告骚扰，首条消息暂不支持发送链接或 @用户名，请先用纯文字说明来意，下一条起即可正常发送。",
       });
       return;
     }
   }
 
   // 7. 已验证用户，转发消息
-  await forwardToTopic(msg, userId, key, rec, env, ctx);
+  await forwardToTopic(msg, userId, key, rec, epochs.verifyEpoch, env, ctx);
 }
 
-async function forwardToTopic(msg, userId, key, rec, env, ctx) {
+async function forwardToTopic(msg, userId, key, rec, verifyEpoch, env, ctx) {
   if (!rec || !rec.thread_id) {
     rec = await createTopic(msg.from, key, userId, env);
   }
 
-  // 标记已完成首条有效消息
-  if (!rec.first_passed) {
+  // 标记已完成当前验证周期的首条有效消息
+  if (rec.first_passed_epoch !== verifyEpoch) {
     rec.first_passed = true;
+    rec.first_passed_epoch = verifyEpoch;
     await env.TOPIC_MAP.put(key, JSON.stringify(rec));
   }
 
@@ -196,6 +202,7 @@ async function forwardToTopic(msg, userId, key, rec, env, ctx) {
     if (desc.includes("thread not found") || desc.includes("topic not found")) {
       const newRec = await createTopic(msg.from, key, userId, env);
       newRec.first_passed = true;
+      newRec.first_passed_epoch = verifyEpoch;
       await env.TOPIC_MAP.put(key, JSON.stringify(newRec));
       await tgCall(env, "forwardMessage", {
         chat_id: env.SUPERGROUP_ID,
@@ -230,7 +237,46 @@ async function handleGlobalAdminCommand(msg, env) {
     parse_mode: "Markdown",
   };
 
-  if (text === "/words") {
+  const cmd = text.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
+
+  if (cmd === "/resetall") {
+    const arg = text.split(/\s+/)[1]?.toLowerCase() || "";
+    const epochs = await getAuthEpochs(env);
+    const nextVerifyEpoch = String(Number(epochs.verifyEpoch) + 1);
+
+    if (arg === "all") {
+      const nextTrustEpoch = String(Number(epochs.trustEpoch) + 1);
+      await Promise.all([
+        env.TOPIC_MAP.put("config:verify_epoch", nextVerifyEpoch),
+        env.TOPIC_MAP.put("config:trust_epoch", nextTrustEpoch),
+      ]);
+      await tgCall(env, "sendMessage", {
+        ...replyOpts,
+        text: `🔄 **已全局重置全部验证与信任白名单**\n\n所有用户（含此前 \`/trust\` 信任用户）下次发消息均需重新通过人机验证。`,
+      });
+      return true;
+    }
+
+    await env.TOPIC_MAP.put("config:verify_epoch", nextVerifyEpoch);
+    await tgCall(env, "sendMessage", {
+      ...replyOpts,
+      text: `🔄 **已重置所有普通已验证用户**\n\n此前通过验证的普通用户下次发消息均需重新验证（\`/trust\` 永久信任白名单已保留）。\n\n如需连同 \`/trust\` 一起清空，请发送 \`/resetall all\` 或 \`/resettrust\`。`,
+    });
+    return true;
+  }
+
+  if (cmd === "/resettrust") {
+    const epochs = await getAuthEpochs(env);
+    const nextTrustEpoch = String(Number(epochs.trustEpoch) + 1);
+    await env.TOPIC_MAP.put("config:trust_epoch", nextTrustEpoch);
+    await tgCall(env, "sendMessage", {
+      ...replyOpts,
+      text: "🔄 **已清空全部 `/trust` 永久信任白名单**\n\n此前信任的用户下次发消息需重新通过验证（如需保留个别熟人，请在其话题中重新发送 `/trust`）。",
+    });
+    return true;
+  }
+
+  if (cmd === "/words") {
     const words = await getBlockedWords(env);
     const body =
       words.length > 0
@@ -337,12 +383,20 @@ async function handleAdminReply(msg, env, ctx) {
   }
 
   if (text === "/reset") {
-    await Promise.all([
+    const key = `user:${userId}`;
+    const rec = await env.TOPIC_MAP.get(key, { type: "json" });
+    const tasks = [
       env.TOPIC_MAP.delete(`verified:${userId}`),
       env.TOPIC_MAP.delete(`fail:${userId}`),
       env.TOPIC_MAP.delete(`cooldown:${userId}`),
       env.TOPIC_MAP.delete(`tempban:${userId}`),
-    ]);
+    ];
+    if (rec) {
+      rec.first_passed = false;
+      delete rec.first_passed_epoch;
+      tasks.push(env.TOPIC_MAP.put(key, JSON.stringify(rec)));
+    }
+    await Promise.all(tasks);
     await tgCall(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -353,7 +407,8 @@ async function handleAdminReply(msg, env, ctx) {
   }
 
   if (text === "/trust") {
-    await env.TOPIC_MAP.put(`verified:${userId}`, "trusted");
+    const { trustEpoch } = await getAuthEpochs(env);
+    await env.TOPIC_MAP.put(`verified:${userId}`, `trusted:${trustEpoch}`);
     await tgCall(env, "sendMessage", {
       chat_id: env.SUPERGROUP_ID,
       message_thread_id: threadId,
@@ -516,8 +571,9 @@ async function handleCallbackQuery(query, env, ctx) {
     if (userAns === state.ans) {
       await tgCall(env, "answerCallbackQuery", { callback_query_id: query.id, text: "✅ 验证通过" });
 
+      const { verifyEpoch } = await getAuthEpochs(env);
       await Promise.all([
-        env.TOPIC_MAP.put(`verified:${userId}`, "1", { expirationTtl: 2592000 }),
+        env.TOPIC_MAP.put(`verified:${userId}`, `v:${verifyEpoch}`, { expirationTtl: 2592000 }),
         env.TOPIC_MAP.delete(`fail:${userId}`),
         env.TOPIC_MAP.delete(`cooldown:${userId}`),
       ]);
@@ -579,6 +635,25 @@ async function handleCallbackQuery(query, env, ctx) {
 
 // ---------------- 风控与内容检测辅助函数 ----------------
 
+async function getAuthEpochs(env) {
+  const [verifyEpoch, trustEpoch] = await Promise.all([
+    env.TOPIC_MAP.get("config:verify_epoch"),
+    env.TOPIC_MAP.get("config:trust_epoch"),
+  ]);
+  return {
+    verifyEpoch: verifyEpoch || "1",
+    trustEpoch: trustEpoch || "0",
+  };
+}
+
+function isTrustedValue(verified, trustEpoch) {
+  if (!verified) return false;
+  if (verified === `trusted:${trustEpoch}`) return true;
+  // 兼容旧版 v4.2 的 "trusted" 标记（在未执行 /resettrust 前保持有效）
+  if (trustEpoch === "0" && verified === "trusted") return true;
+  return false;
+}
+
 async function getBlockedWords(env) {
   const words = await env.TOPIC_MAP.get("config:blockwords", { type: "json" });
   return Array.isArray(words) ? words : [];
@@ -602,12 +677,12 @@ function isForwardedFromChannelOrGroup(msg) {
 function hasLinkOrMention(msg) {
   const entities = [...(msg.entities || []), ...(msg.caption_entities || [])];
   for (const ent of entities) {
-    if (ent.type === "url" || ent.type === "text_link") {
+    if (ent.type === "url" || ent.type === "text_link" || ent.type === "mention") {
       return true;
     }
   }
   const text = [msg.text || "", msg.caption || ""].join(" ");
-  if (/(https?:\/\/|t\.me\/|telegram\.me\/)/i.test(text)) {
+  if (/(https?:\/\/|t\.me\/|telegram\.me\/|@[a-zA-Z0-9_]{4,})/i.test(text)) {
     return true;
   }
   return false;
